@@ -70,7 +70,7 @@ test("git clone returns only shared metadata and one JSON file per mortgage", as
   assert.equal(meta.primary_key, "id");
   assert.deepEqual(Object.keys(meta).sort(), ["columns", "primary_key", "source"]);
   assert.deepEqual(meta.columns, [
-    { name: "id", type: "integer", nullable: false },
+    { name: "id", type: "integer", nullable: false, generated: true },
     { name: "borrower", type: "text", nullable: false },
     { name: "principal", type: "numeric(12,2)", nullable: false },
     { name: "rate", type: "numeric(5,3)", nullable: false },
@@ -120,6 +120,41 @@ test("a push creates, updates and deletes rows in Postgres and another clone can
   await assert.rejects(a.run("push", "origin", "HEAD:refs/heads/other"), /fast-forward pushes/);
 });
 
+test("pull replaces temporary files with Postgres IDs in one follow-up commit", async (t) => {
+  const { db, base } = await start(t);
+  const { run, read, write, commit } = await clone(t, base);
+  const row = JSON.parse(await read("1.json"));
+  delete row.id;
+  const alex = { ...row, borrower: "Alex Kim" };
+  const sam = { ...row, borrower: "Sam Lee", note: "second" };
+  await write("new-alex.json", JSON.stringify(alex));
+  await write("new-sam.json", JSON.stringify(sam));
+  await commit();
+  const parent = (await run("rev-parse", "HEAD")).stdout;
+  await run("push", "origin", "main");
+  await run("pull", "--ff-only");
+  assert.equal((await run("rev-parse", "HEAD^")).stdout, parent);
+  assert.equal((await run("ls-files", "mortgages/new-*")).stdout, "");
+  const expected = [{ id: 105, ...alex }, { id: 106, ...sam }];
+  const result = await db.query("SELECT row_to_json(m) AS data FROM mortgage m WHERE id > 104 ORDER BY id");
+  assert.deepEqual(result.rows, expected.map(data => ({ data })));
+  for (const record of expected) {
+    assert.deepEqual(JSON.parse(await read(`${record.id}.json`)), record);
+  }
+
+  // The next sequence value is already claimed by an explicit ID in this push.
+  const manual = { ...row, id: 107 };
+  await write("107.json", JSON.stringify(manual));
+  await write("new-alex.json", JSON.stringify(alex));
+  await commit();
+  await run("push", "origin", "main");
+  await run("pull", "--ff-only");
+  assert.deepEqual(JSON.parse(await read("107.json")), manual);
+  assert.deepEqual(JSON.parse(await read("108.json")), { id: 108, ...alex });
+  await assert.rejects(read("new-alex.json"), { code: "ENOENT" });
+  await run("fsck", "--strict");
+});
+
 test("invalid commits leave main and Postgres unchanged", async (t) => {
   const { db, base } = await start(t);
   const { run, read, write, commit } = await clone(t, base);
@@ -129,6 +164,9 @@ test("invalid commits leave main and Postgres unchanged", async (t) => {
   const invalid: [string, string, RegExp][] = [
     ["1.json", "{", /invalid JSON/],
     ["1.json", edit({ id: 2 }), /id must match/],
+    ["1.json", edit({ id: undefined }), /id/],
+    ["new-alex.json", edit({ id: 105 }), /id/],
+    ["new-alex.json", edit({ id: undefined, rate: "6.25" }), /rate/],
     ["1.json", edit({ borrower: null }), /borrower/],
     ["1.json", edit({ is_fixed: "false" }), /is_fixed/],
     ["1.json", edit({ note: undefined }), /note/],

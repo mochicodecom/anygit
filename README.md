@@ -15,29 +15,29 @@ npm start
 
 ## Create, update, delete
 
-In another terminal, use `jq` to copy mortgage 1 as 105. Each push writes to Postgres.
+Omit `id` and use a unique `new-<name>.json` per row. Push, then pull the
+server's assignment commit. This example uses `jq` and creates one row.
 
 ```sh
 git clone http://localhost:8080/mortgage
 cd mortgage
-file=mortgages/105.json
-
-jq '.id = 105 | .borrower = "Alex Kim"' mortgages/1.json > "$file"
-git add "$file" && git commit -m "Create mortgage 105" && git push
+jq 'del(.id) | .borrower = "Alex Kim"' mortgages/1.json > mortgages/new-alex.json
+git add mortgages/new-alex.json && git commit -m "Create mortgage" && git push
+git pull --ff-only
+file=$(git diff --no-renames --name-only --diff-filter=A HEAD^ HEAD)
+cat "$file"  # mortgages/105.json on a fresh server
 
 git show "HEAD:$file" | jq '.note = "Paid"' > "$file"
-git add "$file" && git commit -m "Mark mortgage 105 paid" && git push
+git add "$file" && git commit -m "Mark mortgage paid" && git push
 
-git rm "$file" && git commit -m "Delete mortgage 105" && git push
+git rm "$file" && git commit -m "Delete mortgage" && git push
 git log --oneline -- "$file"
 ```
 
-Use `git pull --ff-only` to get changes from other clients.
-
 ## Write rules
 
-- The integer ID must match `mortgages/<id>.json`.
-- Zod checks each commit against the schema in read-only `mortgages/_meta.json`. Include every field, even nullable ones, and no extra keys.
+- For explicit IDs and updates, `id` must match `mortgages/<id>.json`.
+- Zod checks each commit against read-only `mortgages/_meta.json`. Include all other fields, even nullable ones, and no extra keys.
 - Push fast-forward changes to `main` only. Each push runs in one SQL transaction.
 
 ## Deployment

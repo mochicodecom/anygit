@@ -2,7 +2,7 @@ import http from "node:http";
 import { PGlite } from "@electric-sql/pglite";
 import { createServer as createGitServer } from "just-git/server";
 import { seed, table } from "./database.ts";
-import { mortgageHooks } from "./push.ts";
+import { author, mortgageHooks } from "./push.ts";
 
 export async function createServer(db = new PGlite()) {
   try {
@@ -11,7 +11,7 @@ export async function createServer(db = new PGlite()) {
     await git.createRepo(table, { defaultBranch: "main" });
     await git.commit(table, {
       branch: "main",
-      author: { name: "anygit", email: "snapshot@anygit.local" },
+      author,
       message: `Snapshot public.${table}`,
       files,
     });

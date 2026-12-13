@@ -2,9 +2,9 @@ import { readFile } from "node:fs/promises";
 import type { PGlite, Transaction } from "@electric-sql/pglite";
 
 export const table = "mortgage";
-export type Column = { name: string; type: string; nullable: boolean };
+export type Column = { name: string; type: string; nullable: boolean; generated?: boolean };
 
-function json(value: object) {
+export function json(value: object) {
   return JSON.stringify(value, null, 2) + "\n";
 }
 
@@ -12,7 +12,7 @@ export async function seed(db: PGlite) {
   await db.exec(await readFile(new URL("../seed.sql", import.meta.url), "utf8"));
   const { rows: columns } = await db.query<Column>(`
     SELECT attname AS name, format_type(atttypid, atttypmod) AS type,
-           NOT attnotnull AS nullable
+           NOT attnotnull AS nullable, attidentity <> '' AS generated
     FROM pg_attribute
     WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped
     ORDER BY attnum
@@ -25,7 +25,7 @@ export async function seed(db: PGlite) {
   files["mortgages/_meta.json"] = json({
     source: { schema: "public", table },
     primary_key: "id",
-    columns,
+    columns: columns.map(({ generated, ...column }) => generated ? { ...column, generated } : column),
   });
   for (const { data } of rows) {
     files[`mortgages/${data.id}.json`] = json(data);
@@ -34,6 +34,19 @@ export async function seed(db: PGlite) {
 }
 
 export type Edit = { id: number; data: Record<string, unknown> | null };
+
+export async function insertMortgage(tx: Transaction, data: Record<string, unknown>) {
+  const { borrower, principal, rate, term_months, start_date, is_fixed, note } = data;
+  // Explicit IDs don't advance the identity sequence. Skip any they occupy.
+  while (true) {
+    const { rows } = await tx.query<{ id: number }>(`
+      INSERT INTO public.mortgage (borrower, principal, rate, term_months, start_date, is_fixed, note)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      ON CONFLICT (id) DO NOTHING RETURNING id
+    `, [borrower, principal, rate, term_months, start_date, is_fixed, note]);
+    if (rows.length) return rows[0].id;
+  }
+}
 
 export async function applyEdits(tx: Transaction, edits: Edit[]) {
   for (const { id, data } of edits) {
