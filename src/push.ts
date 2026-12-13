@@ -1,25 +1,24 @@
 import type { PGlite, Transaction } from "@electric-sql/pglite";
 import {
   createCommit, getChangedFiles, getNewCommits, readBlob, readCommit, resolveRef,
-  updateTree, writeBlob, type GitRepo, type TreeUpdate,
+  updateTree, type GitRepo, type TreeUpdate,
 } from "just-git/repo";
 import type { ServerHooks } from "just-git/server";
-import { applyEdits, insertMortgage, json, type Column, type Edit } from "./database.ts";
+import { applyEdits, insertMortgage, type Column, type Edit } from "./database.ts";
 import { rowSchema } from "./schema.ts";
 
 export const author = { name: "anygit", email: "snapshot@anygit.local" };
 const main = "refs/heads/main";
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
-type Draft = { path: string; data: Record<string, unknown> };
+type Draft = { path: string; hash: string; data: Record<string, unknown> };
 
 async function assignIds(repo: GitRepo, tx: Transaction, parent: string, drafts: Draft[]) {
   if (!drafts.length) return parent;
   const updates: TreeUpdate[] = [];
   const ids: number[] = [];
-  for (const { path, data } of drafts) {
+  for (const { path, hash, data } of drafts) {
     const id = await insertMortgage(tx, data);
-    const hash = await writeBlob(repo, json({ id, ...data }));
     updates.push({ path, hash: null }, { path: `mortgages/${id}.json`, hash });
     ids.push(id);
   }
@@ -41,8 +40,8 @@ function parseJson(bytes: Uint8Array, path: string): unknown {
 }
 
 export function mortgageHooks(db: PGlite, columns: Column[]): ServerHooks {
-  const schema = rowSchema(columns);
-  const draftSchema = rowSchema(columns.filter(column => !column.generated));
+  const row = rowSchema(columns);
+  const schema = row.omit({ id: true });
   let writing = false;
 
   async function changes(repo: GitRepo, from: string | null, to: string) {
@@ -54,23 +53,25 @@ export function mortgageHooks(db: PGlite, columns: Column[]): ServerHooks {
         throw new Error("Only regular mortgages/<id>.json or mortgages/new-<name>.json files can change");
       }
       const key = match[1];
-      const draft = key.startsWith("new-");
+      const id = key.startsWith("new-") ? null : Number(key);
+      if (id !== null && (String(id) !== key || !row.shape.id.safeParse(id).success)) {
+        throw new Error(`${path}: Invalid ID`);
+      }
       if (!newHash) {
-        if (!draft) edits.push({ id: Number(key), data: null });
+        if (id !== null) edits.push({ id, data: null });
         continue;
       }
 
       const value = parseJson(await readBlob(repo, newHash), path);
-      const result = (draft ? draftSchema : schema).safeParse(value);
+      const result = schema.safeParse(value);
       if (!result.success) {
         const issue = result.error.issues[0];
         throw new Error(`${path}: ${issue.path.join(".")} ${issue.message}`);
       }
-      if (draft) {
-        drafts.push({ path, data: result.data });
+      if (id === null) {
+        drafts.push({ path, hash: newHash, data: result.data });
       } else {
-        if (String(result.data.id) !== key) throw new Error(`${path}: id must match filename`);
-        edits.push({ id: Number(key), data: result.data });
+        edits.push({ id, data: result.data });
       }
     }
     return { edits, drafts };

@@ -15,13 +15,13 @@ npm start
 
 ## Create, update, delete
 
-Omit `id` and use a unique `new-<name>.json` per row. Push, then pull the
-server's assignment commit. This example uses `jq` and creates one row.
+The filename is the ID. For an automatic ID, push `new-<name>.json` and pull
+the server's rename. The JSON stays unchanged.
 
 ```sh
 git clone http://localhost:8080/mortgage
 cd mortgage
-jq 'del(.id) | .borrower = "Alex Kim"' mortgages/1.json > mortgages/new-alex.json
+jq '.borrower = "Alex Kim"' mortgages/1.json > mortgages/new-alex.json
 git add mortgages/new-alex.json && git commit -m "Create mortgage" && git push
 git pull --ff-only
 file=$(git diff --no-renames --name-only --diff-filter=A HEAD^ HEAD)
@@ -36,8 +36,8 @@ git log --oneline -- "$file"
 
 ## Write rules
 
-- For explicit IDs and updates, `id` must match `mortgages/<id>.json`.
-- Zod checks each commit against read-only `mortgages/_meta.json`. Include all other fields, even nullable ones, and no extra keys.
+- Use `mortgages/<id>.json` for explicit IDs and updates. Omit `id` from every record.
+- Zod checks each commit against read-only `mortgages/_meta.json`. Include every other field, even nullable ones, and no extra keys.
 - Push fast-forward changes to `main` only. Each push runs in one SQL transaction.
 
 ## Deployment

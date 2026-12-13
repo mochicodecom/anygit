@@ -4,7 +4,7 @@ import type { PGlite, Transaction } from "@electric-sql/pglite";
 export const table = "mortgage";
 export type Column = { name: string; type: string; nullable: boolean; generated?: boolean };
 
-export function json(value: object) {
+function json(value: object) {
   return JSON.stringify(value, null, 2) + "\n";
 }
 
@@ -18,7 +18,7 @@ export async function seed(db: PGlite) {
     ORDER BY attnum
   `, [`public.${table}`]);
 
-  const { rows } = await db.query<{ data: { id: number } }>(`
+  const { rows } = await db.query<{ data: { id: number } & Record<string, unknown> }>(`
     SELECT row_to_json(m) AS data FROM public.mortgage AS m ORDER BY id
   `);
   const files: Record<string, string> = {};
@@ -28,7 +28,8 @@ export async function seed(db: PGlite) {
     columns: columns.map(({ generated, ...column }) => generated ? { ...column, generated } : column),
   });
   for (const { data } of rows) {
-    files[`mortgages/${data.id}.json`] = json(data);
+    const { id, ...fields } = data;
+    files[`mortgages/${id}.json`] = json(fields);
   }
   return { columns, files };
 }
@@ -62,6 +63,6 @@ export async function applyEdits(tx: Transaction, edits: Edit[]) {
         rate = excluded.rate, term_months = excluded.term_months,
         start_date = excluded.start_date, is_fixed = excluded.is_fixed,
         note = excluded.note
-    `, [JSON.stringify(data)]);
+    `, [JSON.stringify({ ...data, id })]);
   }
 }
