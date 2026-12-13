@@ -27,7 +27,7 @@ async function expectedRows() {
   }
 }
 
-test("git clone returns a single mortgage snapshot on main", async (t) => {
+test("git clone returns shared metadata and one JSON and CSV file per mortgage", async (t) => {
   let base = process.env.BASE_URL;
   if (!base) {
     const server = await createServer();
@@ -47,26 +47,22 @@ test("git clone returns a single mortgage snapshot on main", async (t) => {
   assert.equal((await run("branch", "--show-current")).stdout.trim(), "main");
   assert.equal((await run("rev-list", "--count", "HEAD")).stdout.trim(), "1");
 
-  const csv = parse(await readFile(join(dir, "mortgage.csv"), "utf8"));
-  assert.equal(csv.length, 105);
-  assert.deepEqual(csv[1], ["1", "Borrower 1", "100000.00", "6.250", "180", "2026-01-15", "true", ""]);
-  assert.deepEqual(csv.slice(-4).map((row: string[]) => row[7]), [
-    "paid early, no penalty", 'marked "paid"', "line one\nline two", "",
-  ]);
-
   const expected = await expectedRows();
-  assert.deepEqual(csv[0], Object.keys(expected[0]));
-  assert.deepEqual(csv.slice(1), expected.map(row =>
-    Object.values(row).map(value => String(value ?? ""))
-  ));
+  assert.equal(expected.length, 104);
+  const paths = ["mortgages/_meta.json"];
+  for (const { id } of expected) {
+    paths.push(`mortgages/${id}.json`, `mortgages/${id}.csv`);
+  }
+  assert.deepEqual((await run("ls-files")).stdout.trim().split("\n"), paths.sort());
 
-  const json = JSON.parse(await readFile(join(dir, "mortgage.json"), "utf8"));
-  assert.equal((await run("ls-files")).stdout, "mortgage.csv\nmortgage.json\n");
-  assert.deepEqual(json.source, { schema: "public", table: "mortgage" });
-  assert.equal(new Date(json.snapshot_at).toISOString(), json.snapshot_at);
-  assert.equal(json.sorted_by, "id");
-  assert.equal(json.row_count, csv.length - 1);
-  assert.deepEqual(json.columns, [
+  const read = (file: string) => readFile(join(dir, "mortgages", file), "utf8");
+  const meta = JSON.parse(await read("_meta.json"));
+  assert.deepEqual(meta.source, { schema: "public", table: "mortgage" });
+  assert.equal(new Date(meta.snapshot_at).toISOString(), meta.snapshot_at);
+  assert.equal(meta.sorted_by, "id");
+  assert.equal(meta.row_count, expected.length);
+  assert.ok(!("rows" in meta));
+  assert.deepEqual(meta.columns, [
     { name: "id", type: "integer", nullable: false },
     { name: "borrower", type: "text", nullable: false },
     { name: "principal", type: "numeric(12,2)", nullable: false },
@@ -76,9 +72,15 @@ test("git clone returns a single mortgage snapshot on main", async (t) => {
     { name: "is_fixed", type: "boolean", nullable: false },
     { name: "note", type: "text", nullable: true },
   ]);
-  assert.deepEqual(json.rows, expected.map(row => ({
-    ...row, principal: Number(row.principal), rate: Number(row.rate),
-  })));
+  for (const row of expected) {
+    const json = JSON.parse(await read(`${row.id}.json`));
+    assert.deepEqual(json, {
+      ...row, principal: Number(row.principal), rate: Number(row.rate),
+    }, `${row.id}.json`);
+    const csv = parse(await read(`${row.id}.csv`));
+    const fields = meta.columns.map(({ name }: { name: string }) => String(row[name] ?? ""));
+    assert.deepEqual(csv, [fields], `${row.id}.csv`);
+  }
 
   // Avoid creating a branch if a deployed server accidentally permits writes.
   const flags = process.env.BASE_URL ? ["--dry-run"] : [];

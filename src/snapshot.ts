@@ -6,21 +6,27 @@ export const table = "mortgage";
 const sortedBy = "id";
 
 type Column = { name: string; type: string; nullable: boolean };
-type Row = { csv: (string | null)[]; json: Record<string, unknown> };
+type Row = { csv: (string | null)[]; json: { id: number } & Record<string, unknown> };
 
-function csv(columns: Column[], rows: Row[]) {
-  return stringify([columns.map(column => column.name), ...rows.map(row => row.csv)]);
+function json(value: object) {
+  return JSON.stringify(value, null, 2) + "\n";
 }
 
-function json(columns: Column[], rows: Row[]) {
-  return JSON.stringify({
+function mortgageFiles(columns: Column[], rows: Row[]) {
+  const files: Record<string, string> = {};
+  files["mortgages/_meta.json"] = json({
     source: { schema: "public", table },
     snapshot_at: new Date().toISOString(),
     sorted_by: sortedBy,
     row_count: rows.length,
     columns,
-    rows: rows.map(row => row.json),
-  }, null, 2) + "\n";
+  });
+  for (const row of rows) {
+    const path = `mortgages/${row.json.id}`;
+    files[`${path}.json`] = json(row.json);
+    files[`${path}.csv`] = stringify([row.csv]);
+  }
+  return files;
 }
 
 export async function snapshot() {
@@ -40,10 +46,7 @@ export async function snapshot() {
       SELECT ARRAY[${fields.join(", ")}] AS csv, row_to_json(m) AS json
       FROM public.${table} AS m ORDER BY m.${sortedBy}
     `);
-    return {
-      [`${table}.csv`]: csv(columns, rows),
-      [`${table}.json`]: json(columns, rows),
-    };
+    return mortgageFiles(columns, rows);
   } finally {
     await db.close();
   }
