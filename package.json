@@ -1,0 +1,18 @@
+{
+  "name": "anygit",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "start": "node src/server.ts",
+    "test": "node --test test/clone.test.ts"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "0.6.3",
+    "csv-stringify": "6.9.0",
+    "just-git": "1.10.0"
+  },
+  "devDependencies": {
+    "csv-parse": "7.0.3"
+  }
+}
