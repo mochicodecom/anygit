@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { PGlite } from "@electric-sql/pglite";
-import { parse } from "csv-parse/sync";
 import { createServer } from "../src/server.ts";
 
 const exec = promisify(execFile);
@@ -16,7 +15,7 @@ async function expectedRows() {
   const db = new PGlite();
   try {
     await db.exec(await readFile(new URL("../seed.sql", import.meta.url), "utf8"));
-    // Read native values independently of the exporter's text and JSON projections.
+    // Read native values independently of the exporter's JSON projection.
     const { rows } = await db.query<Record<string, unknown>>(`
       SELECT id, borrower, principal, rate, term_months, start_date::text, is_fixed, note
       FROM public.mortgage ORDER BY id
@@ -27,41 +26,49 @@ async function expectedRows() {
   }
 }
 
-test("git clone returns shared metadata and one JSON and CSV file per mortgage", async (t) => {
-  let base = process.env.BASE_URL;
-  if (!base) {
-    const server = await createServer();
-    server.listen(0, "127.0.0.1");
-    await once(server, "listening");
-    t.after(() => server[Symbol.asyncDispose]());
-    const address = server.address();
-    assert(address && typeof address === "object");
-    base = `http://127.0.0.1:${address.port}`;
-  }
+async function start(t: TestContext) {
+  const db = new PGlite();
+  const server = await createServer(db);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server[Symbol.asyncDispose]());
+  const address = server.address();
+  assert(address && typeof address === "object");
+  return { db, base: `http://127.0.0.1:${address.port}` };
+}
 
+async function clone(t: TestContext, base: string) {
   const dir = await mkdtemp(join(tmpdir(), "anygit-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await exec("git", ["clone", new URL("/mortgage", base).href, dir]);
   const run = (...args: string[]) => exec("git", ["-C", dir, ...args]);
+  const read = (file: string) => readFile(join(dir, "mortgages", file), "utf8");
+  const write = (file: string, text: string) => writeFile(join(dir, "mortgages", file), text);
+  async function commit() {
+    await run("add", "-A");
+    await run("-c", "user.name=Test", "-c", "user.email=test@example.org",
+      "commit", "--no-gpg-sign", "-m", "Change mortgages");
+  }
+  return { run, read, write, commit };
+}
+
+test("git clone returns only shared metadata and one JSON file per mortgage", async (t) => {
+  const base = process.env.BASE_URL || (await start(t)).base;
+  const { run, read } = await clone(t, base);
   await run("fsck", "--strict");
   assert.equal((await run("branch", "--show-current")).stdout.trim(), "main");
   assert.equal((await run("rev-list", "--count", "HEAD")).stdout.trim(), "1");
 
   const expected = await expectedRows();
   assert.equal(expected.length, 104);
-  const paths = ["mortgages/_meta.json"];
-  for (const { id } of expected) {
-    paths.push(`mortgages/${id}.json`, `mortgages/${id}.csv`);
-  }
+  const paths = expected.map(({ id }) => `mortgages/${id}.json`);
+  paths.push("mortgages/_meta.json");
   assert.deepEqual((await run("ls-files")).stdout.trim().split("\n"), paths.sort());
 
-  const read = (file: string) => readFile(join(dir, "mortgages", file), "utf8");
   const meta = JSON.parse(await read("_meta.json"));
   assert.deepEqual(meta.source, { schema: "public", table: "mortgage" });
-  assert.equal(new Date(meta.snapshot_at).toISOString(), meta.snapshot_at);
-  assert.equal(meta.sorted_by, "id");
-  assert.equal(meta.row_count, expected.length);
-  assert.ok(!("rows" in meta));
+  assert.equal(meta.primary_key, "id");
+  assert.deepEqual(Object.keys(meta).sort(), ["columns", "primary_key", "source"]);
   assert.deepEqual(meta.columns, [
     { name: "id", type: "integer", nullable: false },
     { name: "borrower", type: "text", nullable: false },
@@ -77,20 +84,99 @@ test("git clone returns shared metadata and one JSON and CSV file per mortgage",
     assert.deepEqual(json, {
       ...row, principal: Number(row.principal), rate: Number(row.rate),
     }, `${row.id}.json`);
-    const csv = parse(await read(`${row.id}.csv`));
-    const fields = meta.columns.map(({ name }: { name: string }) => String(row[name] ?? ""));
-    assert.deepEqual(csv, [fields], `${row.id}.csv`);
   }
 
-  // Avoid creating a branch if a deployed server accidentally permits writes.
-  const flags = process.env.BASE_URL ? ["--dry-run"] : [];
-  await assert.rejects(run("push", ...flags, "origin", "HEAD:refs/heads/write-test"), /403/);
-  const receive = await fetch(new URL("/mortgage/git-receive-pack", base), {
-    method: "POST",
-    headers: { "Content-Type": "application/x-git-receive-pack-request" },
-    body: "0000",
-  });
-  assert.equal(receive.status, 403);
   const head = (await run("rev-parse", "HEAD")).stdout.trim();
   assert.equal((await run("ls-remote", "--heads", "origin")).stdout, `${head}\trefs/heads/main\n`);
+});
+
+test("a push creates, updates and deletes rows in Postgres and another clone can pull", async (t) => {
+  const { db, base } = await start(t);
+  const a = await clone(t, base);
+  const b = await clone(t, base);
+  const first = JSON.parse(await a.read("1.json"));
+  const added = { ...first, id: 105, borrower: "O'Brien", note: null };
+  const updated = { ...first, note: "repaid", rate: 5.125, is_fixed: false };
+  await a.write("105.json", JSON.stringify(added));
+  await a.commit();
+  await a.run("push", "origin", "main");
+  await b.run("pull", "--ff-only");
+  assert.deepEqual(JSON.parse(await b.read("105.json")), added);
+  assert.equal(await b.read("_meta.json"), await a.read("_meta.json"));
+  await a.write("1.json", JSON.stringify(updated));
+  await a.commit();
+  await a.run("rm", "mortgages/2.json");
+  await a.commit();
+  await a.run("push", "origin", "main");
+
+  const result = await db.query("SELECT row_to_json(m) AS data FROM mortgage m WHERE id IN (1,2,105) ORDER BY id");
+  assert.deepEqual(result.rows, [{ data: updated }, { data: added }]);
+  await b.run("pull", "--ff-only");
+  assert.deepEqual(JSON.parse(await b.read("105.json")), added);
+  assert.deepEqual(JSON.parse(await b.read("1.json")), updated);
+  await assert.rejects(b.read("2.json"), { code: "ENOENT" });
+  await b.run("fsck", "--strict");
+  await assert.rejects(a.run("push", "--force", "origin", "HEAD~1:main"), /fast-forward pushes/);
+  await assert.rejects(a.run("push", "origin", "HEAD:refs/heads/other"), /fast-forward pushes/);
+});
+
+test("invalid commits leave main and Postgres unchanged", async (t) => {
+  const { db, base } = await start(t);
+  const { run, read, write, commit } = await clone(t, base);
+  const initial = (await run("rev-parse", "HEAD")).stdout.trim();
+  const row = JSON.parse(await read("1.json"));
+  const edit = (fields: object) => JSON.stringify({ ...row, ...fields });
+  const invalid: [string, string, RegExp][] = [
+    ["1.json", "{", /invalid JSON/],
+    ["1.json", edit({ id: 2 }), /id must match/],
+    ["1.json", edit({ borrower: null }), /borrower/],
+    ["1.json", edit({ is_fixed: "false" }), /is_fixed/],
+    ["1.json", edit({ note: undefined }), /note/],
+    ["1.json", edit({ term_months: 1.5 }), /term_months/],
+    ["1.json", edit({ start_date: "2026-02-29" }), /start_date/],
+    ["1.json", edit({ principal: 1.001 }), /principal/],
+    ["1.json", edit({ rate: 100 }), /rate/],
+    ["1.json", edit({ extra: 1 }), /extra/],
+    ["_meta.json", "{}", /Only regular/],
+    ["notes.txt", "ignored", /Only regular/],
+  ];
+  for (const [file, content, reason] of invalid) {
+    await write(file, content);
+    await run("rm", "mortgages/2.json");
+    await commit();
+    await assert.rejects(run("push", "origin", "main"), reason);
+    await run("switch", "-C", "main", initial);
+  }
+  // Force a SQL failure after the first edit to exercise transaction rollback.
+  await db.exec("ALTER TABLE mortgage ADD CHECK (id <> 105)");
+  await run("rm", "mortgages/1.json");
+  await write("105.json", edit({ id: 105 }));
+  await commit();
+  await assert.rejects(run("push", "origin", "main"), /check constraint/);
+  await run("switch", "-C", "main", initial);
+
+  await write("1.json", "{}");
+  await commit();
+  await write("1.json", JSON.stringify(row));
+  await commit();
+  await assert.rejects(run("push", "origin", "main"), /1.json/);
+  assert.equal((await run("ls-remote", "--heads", "origin")).stdout, `${initial}\trefs/heads/main\n`);
+  const { rows } = await db.query("SELECT id FROM mortgage WHERE id IN (1,2) ORDER BY id");
+  assert.deepEqual(rows, [{ id: 1 }, { id: 2 }]);
+});
+
+test("competing pushes leave Postgres matching the winning commit", async (t) => {
+  const { db, base } = await start(t);
+  const clients = [await clone(t, base), await clone(t, base)];
+  for (const [index, client] of clients.entries()) {
+    const row = JSON.parse(await client.read("1.json"));
+    await client.write("1.json", JSON.stringify({ ...row, note: String(index) }));
+    await client.commit();
+  }
+  const results = await Promise.allSettled(clients.map(c => c.run("push", "origin", "main")));
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+  const latest = await clone(t, base);
+  const winner = JSON.parse(await latest.read("1.json")).note;
+  assert.equal(winner, String(results.findIndex(r => r.status === "fulfilled")));
+  assert.deepEqual((await db.query("SELECT note FROM mortgage WHERE id = 1")).rows, [{ note: winner }]);
 });

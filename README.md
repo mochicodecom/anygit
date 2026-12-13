@@ -1,12 +1,11 @@
 # anygit
 
-Clone a Postgres table with stock Git. At startup, the server seeds 104 synthetic
-mortgages in PGlite, exports each row as JSON and CSV, then closes the
-database. It serves one read-only commit on `main` from memory.
+Edit a Postgres table with stock Git. The server starts with 104 synthetic
+mortgages in PGlite. Git history and rows live in memory and reset on restart.
 
 ## Run
 
-Use Node 22.18+ and Git.
+Use Node 22.18+ and Git. Set `PORT` to override 8080.
 
 ```sh
 npm ci
@@ -14,29 +13,39 @@ npm test
 npm start
 ```
 
-In another terminal, clone the snapshot. Set `PORT` on the server to change the
-default port of 8080.
+## Create, update, delete
+
+In another terminal, use `jq` to copy mortgage 1 as 105. Each push writes to Postgres.
 
 ```sh
 git clone http://localhost:8080/mortgage
-git -C mortgage fsck --strict
-cat mortgage/mortgages/101.json
-cat mortgage/mortgages/101.csv
+cd mortgage
+file=mortgages/105.json
+
+jq '.id = 105 | .borrower = "Alex Kim"' mortgages/1.json > "$file"
+git add "$file" && git commit -m "Create mortgage 105" && git push
+
+git show "HEAD:$file" | jq '.note = "Paid"' > "$file"
+git add "$file" && git commit -m "Mark mortgage 105 paid" && git push
+
+git rm "$file" && git commit -m "Delete mortgage 105" && git push
+git log --oneline -- "$file"
 ```
 
-The clone contains 209 files under `mortgages/`.
+Use `git pull --ff-only` to get changes from other clients.
 
-- `_meta.json` describes the source table, snapshot time, sort key, row count and ordered columns with types and nullability.
-- `<id>.json` contains one row as a JSON object. Numbers drop trailing zeros. NULL stays distinct from an empty string.
-- `<id>.csv` contains one headerless record in the column order from `_meta.json`. Values use Postgres text formatting. NULL and empty strings both produce empty fields.
+## Write rules
 
-Restarting creates a fresh snapshot with no history. Anyone who can reach the
-server can clone it. Pushes return HTTP 403.
+- The integer ID must match `mortgages/<id>.json`.
+- Zod checks each commit against the schema in read-only `mortgages/_meta.json`. Include every field, even nullable ones, and no extra keys.
+- Push fast-forward changes to `main` only. Each push runs in one SQL transaction.
 
-## Fly.io
+## Deployment
 
-Choose an available app name in `fly.toml`. Keep the existing configuration when
-launching. Deploy one Machine so every clone sees the same commit until restart.
+**Anyone who can reach the server can read and change the data.** Use a trusted
+network. Fly's idle shutdown resets this in-memory demo.
+
+Choose an available app name in `fly.toml` and keep the existing configuration.
 
 ```sh
 fly auth login
@@ -45,6 +54,5 @@ fly deploy --ha=false
 BASE_URL=https://anygit.fly.dev npm test
 ```
 
-Use your app's URL for `BASE_URL`. This runs the clone and integrity checks
-against that server, compares every JSON and CSV record with a fresh local seed, and checks
-write rejection using a dry-run push and an empty receive-pack request.
+Use your app's URL for `BASE_URL` to check a freshly seeded clone. Write tests
+always run against temporary local servers.

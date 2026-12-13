@@ -1,26 +1,27 @@
 import http from "node:http";
+import { PGlite } from "@electric-sql/pglite";
 import { createServer as createGitServer } from "just-git/server";
-import { snapshot, table } from "./snapshot.ts";
+import { seed, table } from "./database.ts";
+import { mortgageHooks } from "./push.ts";
 
-export async function createServer() {
-  const git = createGitServer({});
-  await git.createRepo(table, { defaultBranch: "main" });
-  await git.commit(table, {
-    branch: "main",
-    author: { name: "anygit", email: "snapshot@anygit.local" },
-    message: `Snapshot public.${table}`,
-    files: await snapshot(),
-  });
-  // Only expose Git's two read endpoints. Reject writes before parsing a pack.
-  return http.createServer((req, res) => {
-    if (
-      (req.method === "GET" && req.url === `/${table}/info/refs?service=git-upload-pack`) ||
-      (req.method === "POST" && req.url === `/${table}/git-upload-pack`)
-    ) {
-      return git.nodeHandler(req, res);
-    }
-    res.writeHead(403).end("Read-only repository\n");
-  });
+export async function createServer(db = new PGlite()) {
+  try {
+    const { files, columns } = await seed(db);
+    const git = createGitServer({ hooks: mortgageHooks(db, columns) });
+    await git.createRepo(table, { defaultBranch: "main" });
+    await git.commit(table, {
+      branch: "main",
+      author: { name: "anygit", email: "snapshot@anygit.local" },
+      message: `Snapshot public.${table}`,
+      files,
+    });
+    const server = http.createServer(git.nodeHandler);
+    server.once("close", () => db.close());
+    return server;
+  } catch (error) {
+    await db.close();
+    throw error;
+  }
 }
 
 if (import.meta.main) {

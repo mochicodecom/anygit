@@ -1,0 +1,54 @@
+import { readFile } from "node:fs/promises";
+import type { PGlite, Transaction } from "@electric-sql/pglite";
+
+export const table = "mortgage";
+export type Column = { name: string; type: string; nullable: boolean };
+
+function json(value: object) {
+  return JSON.stringify(value, null, 2) + "\n";
+}
+
+export async function seed(db: PGlite) {
+  await db.exec(await readFile(new URL("../seed.sql", import.meta.url), "utf8"));
+  const { rows: columns } = await db.query<Column>(`
+    SELECT attname AS name, format_type(atttypid, atttypmod) AS type,
+           NOT attnotnull AS nullable
+    FROM pg_attribute
+    WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped
+    ORDER BY attnum
+  `, [`public.${table}`]);
+
+  const { rows } = await db.query<{ data: { id: number } }>(`
+    SELECT row_to_json(m) AS data FROM public.mortgage AS m ORDER BY id
+  `);
+  const files: Record<string, string> = {};
+  files["mortgages/_meta.json"] = json({
+    source: { schema: "public", table },
+    primary_key: "id",
+    columns,
+  });
+  for (const { data } of rows) {
+    files[`mortgages/${data.id}.json`] = json(data);
+  }
+  return { columns, files };
+}
+
+export type Edit = { id: number; data: Record<string, unknown> | null };
+
+export async function applyEdits(tx: Transaction, edits: Edit[]) {
+  for (const { id, data } of edits) {
+    if (data === null) {
+      await tx.query("DELETE FROM public.mortgage WHERE id = $1", [id]);
+      continue;
+    }
+    await tx.query(`
+      INSERT INTO public.mortgage
+      SELECT * FROM json_populate_record(NULL::public.mortgage, $1::json)
+      ON CONFLICT (id) DO UPDATE SET
+        borrower = excluded.borrower, principal = excluded.principal,
+        rate = excluded.rate, term_months = excluded.term_months,
+        start_date = excluded.start_date, is_fixed = excluded.is_fixed,
+        note = excluded.note
+    `, [JSON.stringify(data)]);
+  }
+}
